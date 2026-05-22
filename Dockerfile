@@ -1,18 +1,18 @@
-# 1. Forceer Node.js 18 in plaats van versie 20 of 24
 FROM node:18-alpine
 
-# 2. Installeer de vereiste tools die better-sqlite3 eist voor Node 18
+# Installeer de vereiste tools die better-sqlite3 eist
 RUN apk add --no-cache python3 make g++
 
 WORKDIR /app
 
 COPY package.json ./
 
-# 3. Voer de schone installatie uit
+# Schone installatie van de database en dependencies
 RUN npm install --omit=dev
 
 COPY . .
 
 EXPOSE 3000
 
-CMD ["node", "main.js"]
+# NIEUW: Vertel Docker om het start-commando uit package.json te gebruiken
+CMD ["npm", "start"]
