@@ -1,0 +1,12 @@
+{
+  "nodeModulesDir": "none",
+  "compilerOptions": {
+    "allowJs": true,
+    "lib": ["deno.window", "deno.ns"]
+  },
+  "exclude": [
+    "atomic.db",
+    "node_modules/",
+    ".git/"
+  ]
+}
