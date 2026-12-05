@@ -1,179 +1,41 @@
-# docker-compose.yml — the complete Atomic Search stack.
+# docker-compose.yml — Atomic Search v5 (single self-contained service).
 #
 #   docker compose up -d
-#   → app on http://localhost:3000
+#   → http://localhost:3000
 #
-# Services:
-#   postgres   persistent webpage index (source of truth) + migrations on boot
-#   typesense  full-text search engine (always rebuildable from postgres)
-#   redis      BullMQ queues + search result cache
-#   app        HTTP API + frontend + crawler (single-box default)
-#   worker     dedicated crawl/index worker (scale with --scale worker=N)
-#   backup     nightly pg_dump sidecar
+# Everything (index, crawler, queue, cache, AI) runs inside the one
+# container on SQLite. There are NO external databases to babysit — that is
+# deliberate: it's what makes the app deployable on a free plan and keeps
+# cold starts fast. Set GH_INDEX_PAT to persist the index across rebuilds,
+# or mount ./data as shown below for plain local persistence.
 
 name: atomic-search
 
-x-app-base: &app-base
-  build: .
-  restart: unless-stopped
-  depends_on:
-    postgres:
-      condition: service_healthy
-    typesense:
-      condition: service_healthy
-    redis:
-      condition: service_healthy
-  environment: &app-env
-    NODE_ENV: production
-    PGHOST: postgres
-    PGPORT: "5432"
-    PGDATABASE: ${PGDATABASE:-atomic}
-    PGUSER: ${PGUSER:-atomic}
-    PGPASSWORD: ${PGPASSWORD:-change-me-strong-password}
-    TYPESENSE_HOST: typesense
-    TYPESENSE_PORT: "8108"
-    TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:-change-me-typesense-key}
-    REDIS_URL: redis://redis:6379
-    REDIS_KEY_PREFIX: atomic:
-    CRAWLER_ENABLED: ${CRAWLER_ENABLED:-1}
-    CRAWLER_CONCURRENCY: ${CRAWLER_CONCURRENCY:-8}
-    SEED_URLS: ${SEED_URLS:-}
-    ADMIN_TOKEN: ${ADMIN_TOKEN:-}
-    ATOMIC_AI_ENABLED: ${ATOMIC_AI_ENABLED:-1}
-    ATOMIC_AI_MODEL: ${ATOMIC_AI_MODEL:-glm-5.2}
-    ZAI_BASE_URL: ${ZAI_BASE_URL:-}
-    ZAI_API_KEY: ${ZAI_API_KEY:-}
-    GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
-    GOOGLE_CSE_ID: ${GOOGLE_CSE_ID:-}
-    EMBEDDINGS_ENABLED: ${EMBEDDINGS_ENABLED:-0}
-    BACKUP_DIR: /data/backups
-  volumes:
-    - app-data:/data
-  ulimits:
-    nofile:
-      soft: 65536
-      hard: 65536
-
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ${PGDATABASE:-atomic}
-      POSTGRES_USER: ${PGUSER:-atomic}
-      POSTGRES_PASSWORD: ${PGPASSWORD:-change-me-strong-password}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-atomic} -d ${PGDATABASE:-atomic}"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    # Million-page tuning — raise to taste; the app only needs ~20 conns.
-    command:
-      - "postgres"
-      - "-c"
-      - "max_connections=200"
-      - "-c"
-      - "shared_buffers=512MB"
-      - "-c"
-      - "work_mem=16MB"
-      - "-c"
-      - "effective_cache_size=1536MB"
-      - "-c"
-      - "maintenance_work_mem=128MB"
-
-  typesense:
-    image: typesense/typesense:27.1
-    restart: unless-stopped
-    environment:
-      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:-change-me-typesense-key}
-      TYPESENSE_DATA_DIR: /data
-      # Million-page sizing: RAM cache tuned for a 2-4GB budget.
-      TYPESENSE_MEMORY: 2048m
-      TYPESENSE_ENABLE_CORS: "true"
-    volumes:
-      - tsdata:/data
-    ports:
-      - "127.0.0.1:8108:8108"   # host access for ops; not exposed publicly
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8108/health"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    command: redis-server --save 60 1 --maxmemory 512mb --maxmemory-policy noeviction
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
   app:
-    <<: *app-base
-    ports:
-      - "${PORT:-3000}:3000"
-    environment:
-      <<: *app-env
-      PORT: "3000"
-    deploy:
-      resources:
-        limits:
-          cpus: "2"
-          memory: 1g
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/live"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-
-  # Dedicated crawl/index workers. The app also crawls by default (single-box);
-  # set CRAWLER_ENABLED=0 on the app to crawl only here.
-  worker:
-    <<: *app-base
-    entrypoint: ["node", "worker.js"]
-    environment:
-      <<: *app-env
-      CRAWLER_CONCURRENCY: ${WORKER_CONCURRENCY:-8}
-    deploy:
-      replicas: ${WORKER_REPLICAS:-1}
-      resources:
-        limits:
-          cpus: "2"
-          memory: 1g
-
-  backup:
     build: .
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:${PORT:-3000}"
     environment:
-      PGHOST: postgres
-      PGDATABASE: ${PGDATABASE:-atomic}
-      PGUSER: ${PGUSER:-atomic}
-      PGPASSWORD: ${PGPASSWORD:-change-me-strong-password}
-      BACKUP_DIR: /data/backups
-      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      PORT: ${PORT:-3000}
+      DATA_DIR: /data
+      RENDER_KEEPALIVE: ${RENDER_KEEPALIVE:-0}
+      CRAWL_CONCURRENCY: ${CRAWL_CONCURRENCY:-2}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      ZAI_API_KEY: ${ZAI_API_KEY:-}
+      ZAI_BASE_URL: ${ZAI_BASE_URL:-https://api.z.ai/api/paas/v4}
+      ATOMIC_AI_MODEL: ${ATOMIC_AI_MODEL:-glm-5.2}
+      GH_INDEX_PAT: ${GH_INDEX_PAT:-}
+      GH_INDEX_REPO: ${GH_INDEX_REPO:-}
+      GH_INDEX_BRANCH: ${GH_INDEX_BRANCH:-atomic-search-index}
     volumes:
-      - app-data:/data
-    entrypoint: ["/bin/sh", "-c"]
-    # Every 6 hours: pg_dump + retention sweep. Backups land in ./backups
-    # (bind mount below) — adjust to your storage setup.
-    command:
-      - |
-        while true; do
-          node scripts/backup.mjs --label sched || echo "backup failed"
-          sleep 21600
-        done
+      # Local persistence (optional — comment out if you rely on the
+      # GitHub snapshot instead).
+      - atomic-data:/data
+    # git is required by the optional GitHub index snapshot feature.
+    # node:22-alpine ships it; nothing else to install.
 
 volumes:
-  pgdata:
-  tsdata:
-  redisdata:
-  app-data:
+  atomic-data:

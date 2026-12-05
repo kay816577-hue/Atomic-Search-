@@ -1,60 +1,112 @@
-process.on('uncaughtException', err => {
-  console.error('CRASH:', err);
-  process.exit(1);
-});
+// server.js — Node entrypoint (Render, Railway, Fly, Docker, bare VPS).
+//
+// Boot order matters and is deliberate:
+//   1. restore the SQLite index snapshot from the GitHub data branch (if
+//      GH_INDEX_PAT is set) BEFORE any request or crawler write — restoring
+//      into a live DB would either race WAL writes or push an empty index
+//      back up and wipe the remote snapshot
+//   2. build the Hono app and register static assets FIRST so /css, /js,
+//      /favicon.svg etc. are served by the same process with no route
+//      interception (this is what keeps the favicon + every icon working)
+//   3. start HTTP
+//   4. start the private crawler (self-growing index)
+//   5. optional keepalive self-ping (RENDER_KEEPALIVE=1) to dodge Render's
+//      15-minute free-tier spin-down — see docs/DEPLOYMENT.md
+//
+// No request logging anywhere: queries and clicks are never written to disk.
 
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-
-
-// Node entrypoint — used by Render, Railway, Fly, Docker, bare VPS.
-// Boots the Hono app, starts the private crawler when SQLite is available,
-// and wires up the GitHub-branch-based index snapshot/restore so the crawl
-// index survives Render free-tier restarts with zero external storage.
-
-
 import { buildApp } from "./src/app.js";
 import { startCrawler } from "./src/crawler.js";
 import { startIndexSync } from "./src/git_sync.js";
 
 const port = Number(process.env.PORT) || 10000;
 
-// IMPORTANT: We must restore the SQLite snapshot from the data branch BEFORE
-// any request (or the crawler) is allowed to touch the DB. If a request
-// opens better-sqlite3 on an empty DATA_DIR during restore, the subsequent
-// copy would either race with WAL writes or — worse — we'd push an empty
-// DB back up to the data branch on the next tick and wipe the remote
-// snapshot too. Hence we await the restore phase before starting the HTTP
-// server.
+function log(msg) {
+  console.log(`[atomic] ${msg}`);
+}
+
 async function main() {
+  // ---- 1. snapshot restore (must finish before any DB access) ----
   await startIndexSync().catch((err) =>
-    console.error("index-sync init failed:", err?.message || err)
+    log(`index-sync init failed: ${err?.message || err}`)
   );
 
   const app = buildApp();
 
-  // Pretty URL for /tools — delivers the widgets page without the .html
-  // suffix. Must be registered BEFORE the static fallback so the fallback
-  // doesn't send index.html.
-  app.get("/tools", serveStatic({ path: "./public/tools.html" }));
-
-  // Static frontend. `serveStatic` handles everything under ./public;
-  // anything else falls through to index.html so client-side routing keeps
-  // working.
-  app.use("/*", serveStatic({ root: "./public" }));
-  app.get("*", serveStatic({ path: "./public/index.html" }));
-
-  serve({ fetch: app.fetch, port, hostname: "0.0.0.0" }, (info) => {
-    // Intentionally minimal — no request logging (privacy).
-    console.log(`Atomic Search listening on http://localhost:${info.port}`);
+  // ---- 2. static assets FIRST (favicon, css, js, icons, manifest) ----
+  // Long cache for versioned assets; index.html stays no-store so deploys
+  // land immediately.
+  app.use("/css/*", (c, next) => {
+    c.header("Cache-Control", "public, max-age=604800, immutable");
+    return next();
+  });
+  app.use("/js/*", (c, next) => {
+    c.header("Cache-Control", "public, max-age=604800, immutable");
+    return next();
+  });
+  app.use("/fonts/*", (c, next) => {
+    c.header("Cache-Control", "public, max-age=2592000");
+    return next();
   });
 
-  // Crawler runs after the restore completes, so the first page it writes
-  // lands alongside the restored snapshot instead of on top of an empty DB.
-  startCrawler(5000);
+  app.use("/*", serveStatic({ root: "./public" }));
+
+  // Pretty URL for /tools — must come before the SPA fallback below.
+  app.get("/tools", serveStatic({ path: "./public/tools.html" }));
+
+  // SPA fallback: anything that is not an API route or a real file gets the
+  // app shell. Files with extensions never fall through (that used to make
+  // /favicon.svg return HTML — the "favicon broken" bug).
+  app.get("*", (c) => {
+    const p = c.req.path;
+    if (p !== "/" && /\.[a-zA-Z0-9]{1,8}$/.test(p)) {
+      return c.notFound();
+    }
+    return serveStatic({ path: "./public/index.html" })(c, async () => {});
+  });
+
+  // ---- 3. HTTP ----
+  const server = serve({ fetch: app.fetch, port, hostname: "0.0.0.0" }, (info) => {
+    log(`listening on http://localhost:${info.port} (privacy: no request logging)`);
+  });
+
+  // ---- 4. crawler (after restore) ----
+  startCrawler();
+
+  // ---- 5. optional keepalive (Render free tier spins down after 15 idle
+  // minutes; a self-ping every 10 keeps the app warm for real users) ----
+  if (process.env.RENDER_KEEPALIVE === "1") {
+    const everyMin = Number(process.env.RENDER_KEEPALIVE_MIN) || 10;
+    setInterval(async () => {
+      try {
+        await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(3000) });
+      } catch { /* boot in progress — fine */ }
+    }, everyMin * 60 * 1000).unref?.();
+    log(`keepalive enabled: self-ping every ${everyMin} min`);
+  }
+
+  // ---- graceful shutdown ----
+  let shuttingDown = false;
+  const shutdown = (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`${sig} received — closing server`);
+    server.close(() => process.exit(0));
+    // Hard exit if close hangs (pending keep-alive sockets etc.)
+    setTimeout(() => process.exit(0), 4000).unref?.();
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
+process.on("uncaughtException", (err) => {
+  console.error("[atomic] CRASH:", err?.stack || err);
+  process.exit(1);
+});
+
 main().catch((err) => {
-  console.error("atomic-search boot failed:", err?.message || err);
+  console.error("[atomic] boot failed:", err?.stack || err);
   process.exit(1);
 });

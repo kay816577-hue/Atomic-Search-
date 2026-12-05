@@ -1,20 +1,23 @@
 {
   "name": "atomic-search",
-  "version": "1.0.0",
+  "version": "5.0.0",
   "type": "module",
   "main": "server.js",
+  "description": "Atomic Search — private, anonymous meta-search with its own growing index. Zero external services required.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node server.js",
-    "postinstall": "npm rebuild better-sqlite3 --build-from-source"
-  },
-  "engines": {
-    "node": "18.x"
+    "check": "node scripts/check-syntax.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "test": "node scripts/check-syntax.mjs && node scripts/smoke.mjs"
   },
   "dependencies": {
-    "@hono/node-server": "^1.12.0",
-    "better-sqlite3": "^9.4.0",
-    "hono": "^4.5.0",
-    "linkedom": "^0.16.10",
-    "nanoid": "^5.0.7"
+    "@hono/node-server": "^1.14.4",
+    "better-sqlite3": "^11.10.0",
+    "hono": "^4.9.7",
+    "linkedom": "^0.18.5"
   }
 }

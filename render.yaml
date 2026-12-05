@@ -1,22 +1,45 @@
+# Render.com deployment — free plan friendly.
+#
+# The app is fully self-contained: SQLite index, in-process crawler, no
+# external services. Persistence on the free plan (no persistent disk) is
+# handled by the GitHub data-branch snapshot (GH_INDEX_* vars below).
+#
+# Recommended env vars (set in the Render dashboard, not here — they're
+# secrets): ADMIN_TOKEN, VIRUSTOTAL_API_KEY, ZAI_API_KEY, GH_INDEX_PAT.
+
 services:
   - type: web
     name: atomic-search
-    env: node
+    runtime: node
     plan: free
-    buildCommand: npm install
-    startCommand: node server.js
     autoDeploy: true
+    buildCommand: npm install --no-audit --no-fund
+    startCommand: node server.js
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
-        value: 20
+        value: "22"
       - key: DATA_DIR
         value: /opt/render/project/src/data
+      # Trust Render's x-forwarded-for so per-IP rate limiting works
+      # (without this, all clients share one rate bucket).
+      - key: TRUSTED_PROXY
+        value: "1"
 
-      # --- Persistent index (Render free tier has no persistent disk; we
-      # snapshot SQLite to a data branch of the GitHub repo instead). The PAT
-      # needs `contents:write` on this repo only. If unset, the crawler still
-      # runs but its index resets on each deploy.
+      # Speed: keep the app warm (Render free spins down after 15 idle
+      # minutes; this self-pings every 10). Costs nothing but keeps the
+      # 750 free hours busy — one service fits inside the monthly budget.
+      - key: RENDER_KEEPALIVE
+        value: "1"
+
+      # Crawler pacing tuned for the free plan's 0.1 vCPU burst limit.
+      - key: CRAWL_CONCURRENCY
+        value: "2"
+      - key: CRAWL_INTERVAL_MS
+        value: "2000"
+
+      # --- Persistent index (GitHub data branch; needs contents:write on
+      # this repo only). Unset = the index rebuilds from searches/seeds.
       - key: GH_INDEX_PAT
         sync: false
       - key: GH_INDEX_REPO
@@ -24,47 +47,20 @@ services:
       - key: GH_INDEX_BRANCH
         value: atomic-search-index
       - key: GH_INDEX_INTERVAL
-        value: "120"
+        value: "180"
 
-      # --- URL + download safety checks (VirusTotal). Free key at
-      # https://www.virustotal.com/gui/my-apikey — 500 req/day.
+      # --- Optional admin API (prune/clear/push index). Generate with:
+      #     openssl rand -hex 24
+      - key: ADMIN_TOKEN
+        sync: false
+
+      # --- Optional: URL/file safety checks (VirusTotal, free 500/day).
       - key: VIRUSTOTAL_API_KEY
         sync: false
 
-      # --- Optional: Google OAuth sign-in. Get a client at
-      # https://console.cloud.google.com/apis/credentials. Redirect URI must
-      # be https://<your-render-domain>/api/auth/google/callback
-      - key: GOOGLE_CLIENT_ID
+      # --- Optional: Atomic AI (GLM via an OpenAI-compatible endpoint).
+      # ZAI_BASE_URL defaults to https://api.z.ai/api/paas/v4
+      - key: ZAI_API_KEY
         sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-
-      # --- Optional: SMTP for email sign-in / confirmation messages. Any SMTP
-      # provider works (Resend, SendGrid, Postmark, Gmail SMTP, …).
-      - key: SMTP_HOST
-        sync: false
-      - key: SMTP_PORT
-        value: "587"
-      - key: SMTP_USER
-        sync: false
-      - key: SMTP_PASS
-        sync: false
-      - key: SMTP_FROM
-        value: "Atomic Search <noreply@atomicsearch.local>"
-
-      # --- Optional: session-cookie signing secret. If unset we derive a
-      # best-effort one from the PAT/VT key so sessions still survive
-      # restarts, but you should set this to a long random string in prod.
-      - key: ATOMIC_SESSION_SECRET
-        sync: false
-
-      # --- Optional: AI backends (opt-in per user). If neither is set the
-      # extractive fallback still works with zero config.
-      - key: HF_API_TOKEN
-        sync: false
-      - key: OPENAI_API_KEY
-        sync: false
-      - key: OPENAI_API_BASE
-        sync: false
-      - key: OPENAI_MODEL
-        sync: false
+      - key: ATOMIC_AI_MODEL
+        value: glm-5.2
