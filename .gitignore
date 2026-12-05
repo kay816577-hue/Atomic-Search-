@@ -1,12 +1,8 @@
 node_modules/
 data/
 *.db
-*.db-journal
 *.db-wal
 *.db-shm
 .env
-.env.*
 .DS_Store
-.vercel/
-.wrangler/
-dist/
+npm-debug.log*

@@ -4,7 +4,7 @@
 
 (function () {
   "use strict";
-  const VERSION = "v3.0.0";
+  const VERSION = "v5.0.0";
   const KEY = "atomic:whatsnew";
   const FOREVER = "forever";
 

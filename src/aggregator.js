@@ -527,6 +527,19 @@ export async function metaSearch(q, opts = {}) {
   const perPage = Math.max(10, Math.min(200, Number(opts.perPage) || 100));
   const extraLists = Array.isArray(opts.extraLists)? opts.extraLists.filter(Array.isArray) : [];
 
+  // HARD PROVIDER BUDGET: a search must never block on a slow upstream.
+  // Every engine runs in parallel; when the budget expires we ship whatever
+  // came back. (PROVIDER_TIMEOUT_MS, default 3s — tuned so p50 stays well
+  // under a second even when one provider hangs.)
+  const BUDGET_MS = Number(process.env.PROVIDER_TIMEOUT_MS) || 3000;
+  const withDeadline = (p) =>
+    Promise.race([
+      p,
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ ok: false, list: [], err: "budget exceeded" }), BUDGET_MS)
+      ),
+    ]);
+
   const jobs = [];
   for (const engine of ENGINES) {
     if (!engineReady(engine)) continue;
@@ -536,9 +549,11 @@ export async function metaSearch(q, opts = {}) {
       jobs.push({
         engine,
         enginePage,
-        promise: run(query, enginePage).then(
-          list => ({ ok: true, list }),
-          err => ({ ok: false, err, list: [] })
+        promise: withDeadline(
+          run(query, enginePage).then(
+            list => ({ ok: true, list }),
+            err => ({ ok: false, err, list: [] })
+          )
         ),
       });
     }

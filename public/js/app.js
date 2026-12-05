@@ -35,7 +35,18 @@
   }
   function faviconUrl(host) {
     if (!host) return "";
-    return "https://www.google.com/s2/favicons?sz=32&domain=" + encodeURIComponent(host);
+    // Relayed through our own server (CSP img-src stays 'self' and the
+    // user's browser never contacts Google's favicon service).
+    return "/api/favicon?host=" + encodeURIComponent(host);
+  }
+  // Route ANY third-party image through the server relay. This is the fix
+  // for the broken image relay: raw bing/ddg/wikimedia URLs were blocked by
+  // our CSP (and leaked the user's IP to every image host).
+  function imgSrc(u) {
+    if (!u) return "";
+    u = String(u);
+    if (u.startsWith("data:") || u.startsWith("/")) return u;
+    return "/api/img?url=" + encodeURIComponent(u);
   }
   function hostOf(url) {
     try { return new URL(url).hostname.replace(/^www\./, ""); } catch (e) { return ""; }
@@ -490,7 +501,7 @@
     if (!ans || !ans.text) return "";
     var host = (function () { try { return new URL(ans.url).hostname.replace(/^www\./, ""); } catch (e) { return ""; } })();
     var thumb = ans.thumbnail
-      ? '<img class="answer-thumb" src="' + esc(ans.thumbnail) + '" alt="" loading="lazy" referrerpolicy="no-referrer" />'
+      ? '<img class="answer-thumb" src="' + esc(imgSrc(ans.thumbnail)) + '" alt="" loading="lazy" referrerpolicy="no-referrer" />'
       : "";
     var link = ans.url
       ? '<a class="answer-link" href="' + esc(linkFor(ans.url)) + '" target="_top" rel="noreferrer noopener">Read more on ' + esc(host || ans.source) + " →</a>"
@@ -552,7 +563,7 @@
     var p = r.preview;
     if (!p || !p.text) return "";
     var thumb = p.thumbnail
-      ? '<img class="preview-thumb" src="' + esc(p.thumbnail) + '" alt="" loading="lazy" referrerpolicy="no-referrer" />'
+      ? '<img class="preview-thumb" src="' + esc(imgSrc(p.thumbnail)) + '" alt="" loading="lazy" referrerpolicy="no-referrer" />'
       : "";
     var textHtml = highlight(p.text, terms);
     var sourceLabel = p.source === "Wikipedia"
@@ -699,7 +710,7 @@
         var viewUrl = "/go?url=" + encodeURIComponent(img.source || img.image);
         return (
           '<a href="' + esc(viewUrl) + '" target="_top" rel="noreferrer noopener">' +
-          '  <img loading="lazy" src="' + esc(img.thumbnail || img.image) + '" alt="' + esc(img.title || "") + '">' +
+          '  <img loading="lazy" src="' + esc(imgSrc(img.thumbnail || img.image)) + '" alt="' + esc(img.title || "") + '">' +
           (img.title ? '<span class="caption">' + esc(img.title) + "</span>" : "") +
           "</a>"
         );

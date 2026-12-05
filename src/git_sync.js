@@ -285,6 +285,11 @@ async function pushSnapshot(cfg, workDir, extraHeader) {
 export async function startIndexSync() {
   if (started) return;
   started = true;
+  // Tests / API-only deployments can opt out entirely (no network, no git).
+  if ((process.env.GH_INDEX_DISABLED || "") === "1") {
+    log("GH_INDEX_DISABLED=1 — skipping snapshot sync");
+    return;
+  }
   const cfg = getConfig();
   syncHealth.configured = cfg.canPush;
   syncHealth.branch = cfg.branch;

@@ -1,252 +1,129 @@
-# Atomic Search
+# Atomic Search v5 — "Warp"
 
 A privacy-first search engine with its own growing anonymous index. One
-search box, clean Google-style UI, zero tracking.
+search box, a premium multi-theme UI, zero tracking, **zero external
+services** — the whole stack is one Node process.
 
-- **No trackers.** No cookies on anonymous browsing, no referrer, no analytics,
-  no logs of queries.
-- **Our own index.** A background crawler builds a SQLite index of the pages
-  Atomic surfaces; strong matches from the index are promoted above everything
-  else and clearly labelled "From our own index". The index grows with every
-  search and with every URL you submit.
-- **Persistent across restarts.** On Render's free tier (no persistent disk),
-  Atomic snapshots its SQLite DB to a data branch of a GitHub repo and
-  restores it on boot — no Postgres, no external storage service needed,
-  and the site, the running server, and GitHub all stay in sync.
-- **Seven-engine meta layer.** Every query fans out anonymously and in
-  parallel to Startpage, Brave, Bing, DuckDuckGo, Wikipedia, Hacker News,
-  and Reddit. Upstream engines are not identified in the response — results
-  are merged under the single "atomic" brand.
-- **Smart ranking.** Reciprocal Rank Fusion + cross-source agreement boost
-  + keyword relevance + popular-site prior (Wikipedia, MDN, GitHub, arxiv,
-  etc. are nudged up when they actually match the query).
-- **Anonymous view.** Every outbound click can optionally be rewritten to
-  pass through Atomic so the destination never sees your IP or referrer.
-- **Safety checks.** A coloured dot on each result shows whether VirusTotal
-  has flagged it. A `/go` interstitial runs the full check before you leave.
-- **Download scanner.** Signed-in users can paste any download URL and get a
-  VirusTotal verdict across 70+ antivirus engines.
-- **35+ themes** — dark, light, OLED, futuristic, mood. Tokyo Night,
-  Catppuccin, Rosé Pine, Plasma, Synthwave, Matrix, and more.
+```
+   Browser ──► Atomic (Hono, single container)
+                 ├─ Meta-search: Startpage · Brave · Bing · DuckDuckGo ·
+                 │  Wikipedia · Hacker News · Reddit · SearXNG · Marginalia
+                 │  (parallel, 3s hard budget, circuit-breaker cooldowns)
+                 ├─ Own index: SQLite (FTS5) ← self-growing crawler
+                 │  (robots.txt aware, per-host politeness, backoff queue)
+                 ├─ Image + favicon relays (/api/img, /api/favicon)
+                 │  → the browser never talks to third-party hosts
+                 ├─ Atomic AI (optional): GLM via OpenAI-compatible API or
+                 │  z-ai-web-dev-sdk — streaming answers with [n] citations
+                 └─ Persistence: GitHub data-branch snapshot (free-tier safe)
+```
 
-## Run it locally
+## What's new in v5
+
+| Area | Change |
+|---|---|
+| **Boot crash** | Fixed: missing `storage.js` exports, invalid crawler syntax, import-time DB init. The app now boots and boots **fast**. |
+| **Schema migration** | Old v1–v3 databases (incl. restored GitHub snapshots) are upgraded in place — `crawl_queue`/`pages` migrate automatically. |
+| **Favicon** | Full icon set: crisp `favicon.svg`, real `favicon.ico` (16/32/48/64), `apple-touch-icon`, PWA `site.webmanifest`. Verified served with correct content types. |
+| **Image relay** | New `/api/img?url=` + `/api/favicon?host=` endpoints: SSRF-guarded, image-only, 3 MB cap, cached. The frontend routes **every** third-party image through them, so the CSP is `img-src 'self' data:` and image hosts never see users' IPs. |
+| **Atomic AI** | Server-side GLM assistant (SSE streaming, real `[n]` citations, conversation history, deletable). Env-gated: `ZAI_API_KEY` or an OpenAI-compatible endpoint — never fabricated sources. |
+| **Security** | Hard-coded VirusTotal key removed from source (env-only now), admin API authenticated (`ADMIN_TOKEN`, 401/503 semantics), CSP tightened to zero third-party origins, `COOP/CORP/Origin-Agent-Cluster` headers, rate limits on every relay. |
+| **Speed** | gzip everywhere, 3 s hard provider budget (search p50 **1.4 s cold / 6 ms warm-cache**), parallel instant answers, 1.2 s eager-crawl budget, prebuilt SQLite, optional keepalive (`RENDER_KEEPALIVE=1`). |
+| **UI** | New `premium.css` design system: glass topbar, animated hero, refined result cards, masonry image grid, AI panel, reduced-motion support. 56 themes still work. |
+| **Hygiene** | Broken CI YAML fixed (`branches: ain]` → real pipeline), dead v4 PG/Typesense/Redis stack removed from the boot path, no secrets in source, `npm test` = syntax + 18-check live smoke suite. |
+
+## Quick start
 
 ```bash
 npm install
-npm start
-# open http://localhost:3000
+npm start            # http://localhost:3000
+npm test             # static check + live smoke suite
 ```
 
-Node ≥ 18 required.
-
-## Self-hosting
-
-Atomic is designed to be self-hosted. Pick a deployment target and follow
-the matching section.
-
-### Docker / VPS (recommended for privacy)
+Docker:
 
 ```bash
-git clone https://github.com/kay816577-hue/Atomic-Search-.git
-cd Atomic-Search-
-docker build -t atomic-search .
-docker run -d --name atomic -p 3000:3000 \
-  -v $PWD/data:/data \
-  -e DATA_DIR=/data \
-  atomic-search
+docker compose up -d --build
 ```
 
-Point a reverse proxy (Caddy / nginx / Traefik) at port `3000`. The SQLite
-index is stored in the mounted `./data` volume so it survives container
-restarts automatically — you don't need the GitHub snapshot mode.
+Render (free plan): the repo ships `render.yaml` — create a **Blueprint**
+deployment and set `ADMIN_TOKEN` (+ optional `ZAI_API_KEY`,
+`VIRUSTOTAL_API_KEY`, `GH_INDEX_PAT`). See `docs/DEPLOYMENT.md`.
 
-### Render (free tier)
+## Configuration
 
-1. Fork this repo to your own GitHub account.
-2. Create a new **Web Service** on Render pointing at your fork.
-3. `render.yaml` in the repo wires everything up automatically (Node 20,
-   `npm install`, `node server.js`).
-4. To survive Render's free-tier filesystem wipes, set these env vars on
-   the Render service:
+Everything is env-driven; copy `.env.example`. Highlights:
 
-   | Variable | Value |
-   | --- | --- |
-   | `GH_INDEX_PAT` | A GitHub PAT with `contents:write` on your fork |
-   | `GH_INDEX_REPO` | `your-user/your-fork` (defaults to the render default) |
-   | `GH_INDEX_BRANCH` | `atomic-search-index` (default) |
-   | `GH_INDEX_INTERVAL` | `120` (seconds between snapshots, default) |
+| Var | Default | Purpose |
+|---|---|---|
+| `PORT` | `10000` | HTTP port (Render sets it) |
+| `DATA_DIR` | `.` | Where `atomic.db` lives |
+| `TRUSTED_PROXY` | `0` | Trust `x-forwarded-for` for rate limits (set `1` on Render) |
+| `ADMIN_TOKEN` | unset | Enables `/api/admin/*` (unset = endpoints answer 503) |
+| `VIRUSTOTAL_API_KEY` | unset | URL/file safety verdicts (unset = "unscanned") |
+| `ZAI_API_KEY` / `OPENAI_API_BASE` | unset | Atomic AI backend (OpenAI-compatible) |
+| `ATOMIC_AI_MODEL` | `glm-5.2` | Model name (falls back through real GLM models) |
+| `GH_INDEX_PAT` + `GH_INDEX_REPO` + `GH_INDEX_BRANCH` | unset | GitHub snapshot persistence |
+| `RENDER_KEEPALIVE` | `0` | `1` = self-ping to dodge free-tier spin-down |
+| `PROVIDER_TIMEOUT_MS` | `3000` | Hard meta-search budget per query |
+| `CRAWL_CONCURRENCY` / `CRAWL_INTERVAL_MS` | `2` / `1500` | Crawler pacing |
 
-   With those set, every 2 min the running server commits its SQLite DB
-   to the chosen branch. On the next deploy/restart, Atomic restores from
-   that branch BEFORE the HTTP server or crawler starts, so the index
-   stays in sync across GitHub, the site, and the server forever.
+## Privacy model
 
-### Vercel
+- No accounts, no cookies, no query logging, no click logging.
+- Rate limiting uses a **non-reversible hash** of the client IP, kept in
+  memory only.
+- All third-party images (thumbnails, favicons) load through the server
+  relay — image hosts never see the user.
+- AI chats live under a random conversation id held by the client and are
+  deletable via the panel; nothing is logged server-side.
 
-1. Fork this repo.
-2. Import it into Vercel. The `api/[[...slug]].js` function handles all
-   dynamic routes and `public/` is served statically.
-3. Because Vercel serverless functions have no local disk, set the same
-   `GH_INDEX_*` env vars as Render above so the index lives on the data
-   branch. The function reads it on cold start.
+## API surface
 
-### Cloudflare Pages
+```
+GET  /api/health              liveness (microseconds, no DB)
+GET  /api/ready               DB probe
+GET  /api/search?q=&page=     meta + own-index fusion, related, did-you-mean
+GET  /api/images?q=           image search
+GET  /api/img?url=            image relay (SSRF-guarded)
+GET  /api/favicon?host=       favicon relay
+GET  /api/stats               real index counters
+POST /api/submit              suggest a URL to the crawler
+GET  /api/safety?url=         VirusTotal verdict
+POST /api/safety/batch        up to 20 verdicts at once
+POST /api/scan/url|file|upload  download/file scanning
+GET  /api/ai/status           AI availability (no secrets)
+POST /api/ai/chat             SSE stream: meta → delta* → done
+GET/DELETE /api/ai/conversations/:id
+POST /api/admin/prune-index   auth: Bearer $ADMIN_TOKEN
+POST /api/admin/clear-index   auth
+POST /api/admin/push-index    auth (force snapshot)
+GET  /api/v1/*                CORS-open public mirror with attribution
+```
 
-1. Fork this repo.
-2. Create a new Cloudflare Pages project pointed at it. `wrangler.toml` +
-   `functions/[[path]].js` handle the routing.
-3. Cloudflare Workers don't currently support better-sqlite3; the Atomic
-   index runs in the LRU-cache fallback mode only. Meta-search and the
-   anonymous proxy work fine. If you want a persistent own-index on
-   Cloudflare, deploy the Render/VPS flavour instead.
+## Repo layout
 
-### Generate a GitHub PAT
+```
+server.js            boot: restore → static → HTTP → crawler → keepalive
+src/app.js           all HTTP routes (Hono)
+src/storage.js       SQLite layer: pages, FTS5, queue, cache, AI chats + migrations
+src/crawler.js       robots-aware polite crawler
+src/aggregator.js    meta-search + ranking fusion + provider budget
+src/ai.js            Atomic AI (RAG + SSE + citations)
+src/proxy.js         anonymising /proxy (safe view)
+src/safety.js        VirusTotal (env key only)
+src/images.js        image meta-search
+src/git_sync.js      GitHub data-branch snapshot/restore
+public/              frontend (index.html, tools.html, 9 JS modules, 5 CSS layers)
+scripts/             check-syntax.mjs · smoke.mjs · make-icons.py · refresh-blocklists.mjs
+docs/                DEPLOYMENT.md · BUG-REPORT.md · FINAL-REPORT-v5.md
+```
 
-The restart-safe index persistence needs a fine-grained PAT:
-
-1. GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → **Generate new token**.
-2. Repository access: only the fork you're deploying (e.g. `your-user/Atomic-Search-`).
-3. Repository permissions → **Contents: Read and write**.
-4. Copy the token and paste it into `GH_INDEX_PAT` on Render / Vercel.
-
-The token is only used to push the SQLite file. It is never exposed to
-clients, never logged, and never used for anything else.
-
-### Full environment variable reference (all optional)
-
-| Variable | Purpose |
-| --- | --- |
-| `VIRUSTOTAL_API_KEY` | Enables URL + download safety checks |
-| `GH_INDEX_PAT` | GitHub PAT (`contents:write`) for index persistence |
-| `GH_INDEX_REPO` | Override the repo used for snapshots |
-| `GH_INDEX_BRANCH` | Branch name for snapshots (default `atomic-search-index`) |
-| `GH_INDEX_INTERVAL` | Snapshot interval in seconds (default 120 = 2 min) |
-| `ENABLE_MARGINALIA` | Set to `1` to also query the Marginalia small-web engine |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | "Continue with Google" sign-in. Redirect URI: `https://<host>/api/auth/google/callback` |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | Email magic-link sign-in |
-| `ATOMIC_SESSION_SECRET` | Long random string for signing session cookies |
-| `HF_API_TOKEN` / `OPENAI_API_KEY` / `OPENAI_API_BASE` / `OPENAI_MODEL` | Optional AI backends |
-| `DATA_DIR` | Where to put the SQLite DB (default `./data`) |
-| `PORT` | Server port (default 3000) |
-
-Without any of these, Atomic still runs end-to-end — just without safety
-badges, sign-in, or cross-restart persistence.
-
-## How the index works
-
-1. You search. Atomic fans out across seven engines in parallel — all with
-   spoofed UA, no cookies, no referrer — and combines the results.
-2. Results are rank-fused, de-duplicated, keyword-scored, and popular-site-
-   weighted. Any strong matches from our own indexed pages are promoted
-   to the top and visually badged.
-3. The top result URLs are added to the crawl queue. A background worker
-   pulls from that queue every 5 seconds, fetches the page, strips it to
-   plain text, and writes it to SQLite. Stale pages (>14 days old) are
-   re-crawled hourly.
-4. Every `GH_INDEX_INTERVAL` seconds (default 120 = 2 min) the SQLite
-   file is committed + pushed to the data branch of the configured repo.
-   On boot, `startIndexSync()` runs BEFORE the HTTP server or crawler
-   start, so the index is always restored to the latest good snapshot
-   before anyone can write to it.
-5. Submitting a URL via the Submit dialog crawls it eagerly and kicks an
-   immediate snapshot, so "add → it's in our index → it's on GitHub"
-   holds within the next tick, not the next interval.
-
-The net result: the on-GitHub snapshot, the running server, and the live
-site are always in sync — even across Render's free-tier deploy wipes.
-
-## Terms of Service
-
-_Last updated: 2026. These terms apply to atomicsearch.io and any other
-deployment of this codebase. They describe what the software does and the
-promises it actually keeps._
-
-By using Atomic Search you agree that:
-
-1. **Atomic is provided "as is"**, with no warranty. It is a meta-search
-   engine; the result quality depends on public upstream engines we do
-   not control. If an upstream engine blocks us, some queries may return
-   fewer results until its self-healing tracker resets.
-2. **Atomic does not own the content of indexed pages.** Titles and short
-   extracts are cached for re-ranking only. You must respect the
-   copyright of any page you visit via Atomic.
-3. **No illegal use.** Don't use Atomic to search for, distribute, or
-   scan material that is illegal in your jurisdiction. Attempting to use
-   the safety scanner to confirm that malware runs is prohibited.
-4. **No scraping of Atomic itself.** The `/api/search` endpoint is
-   rate-limited. Persistent abuse may result in your IP's request being
-   throttled (we hash it in memory, we never store it).
-5. **Self-hosted deployments are your responsibility.** Operators of a
-   fork must comply with their own local law and, if they enable
-   sign-in, inform their users about data retention appropriate to
-   their deployment.
-
-The source code is released under the MIT license; see `LICENSE`.
-
-## Privacy Notice
-
-_Last updated: 2026. This notice is what the code actually does today.
-If you find a discrepancy, it is a bug — open an issue._
-
-### What Atomic DOES NOT store
-
-- **Search queries.** Your query is passed to the upstream engines at
-  request time and discarded. There is no query log, no SQL table of
-  searches, no file written to disk containing queries.
-- **IP addresses.** We do not log or persist the IP address of any
-  search request. The rate limiter keeps a short-lived in-memory token
-  bucket keyed by a SHA-256 hash of the IP; the bucket is evicted on
-  idle and never written to disk.
-- **User-Agent or Referer strings** of incoming requests.
-- **Analytics cookies.** Atomic sets zero cookies unless you are signed
-  in — in which case the only cookie is a session token (HMAC-signed,
-  HTTP-only, SameSite=Lax, expires).
-- **Third-party trackers.** The frontend loads only assets served from
-  the same origin.
-
-### What Atomic DOES store
-
-- **The crawl index** — page URLs, titles, plain-text extracts, and a
-  timestamp — for the subset of pages it indexes. This is the "our
-  own index" that powers ranking. No per-user information is attached
-  to any indexed page.
-- **Submitted URLs.** If you click "Submit a URL", the URL is kept so
-  the crawler can prioritise it. Your IP is not associated with the
-  submission.
-- **Safety-scan verdicts.** Hash-keyed verdicts from VirusTotal are
-  cached (up to 24 h per URL / file hash) so we don't re-hit the API.
-
-### Outbound behaviour
-
-- Atomic fetches upstream engines from its server, with a generic
-  Firefox User-Agent, no cookies, no Referer, and a hard timeout. The
-  upstream engines see Atomic's IP, not yours.
-- Clicks on results can optionally route through `/go` (a safety
-  interstitial) or `/proxy` (an anonymous HTML proxy). Both drop your
-  IP, referrer, and cookies before the outbound fetch.
-
-### Sign-in (optional)
-
-If the operator has configured Google OAuth or SMTP magic-link sign-in,
-the only user data stored is: the email address you signed in with, a
-numeric user id, and the session expiry. You can delete your account at
-any time by signing out and contacting the operator.
-
-### SSRF + sandbox guarantees
-
-The `/proxy` and `/api/scan/file` endpoints refuse to fetch:
-`localhost`, `127.0.0.0/8`, `169.254.0.0/16` (including the cloud
-metadata IP `169.254.169.254`), `10.0.0.0/8`, `172.16.0.0/12`,
-`192.168.0.0/16`, IPv6 loopback/ULA/link-local, and any non-HTTP(S)
-scheme. See `src/safeurl.js`.
-
-### Data that IS persisted to GitHub
-
-The SQLite index (`atomic.db`) is periodically snapshotted to the
-`atomic-search-index` branch of the configured repo. This snapshot
-contains indexed pages only — no query log, no IP, no user data. If
-you delete the branch, the next boot starts with an empty index.
+Icons (`favicon.ico`, `icon-192.png`, `icon-512.png`,
+`apple-touch-icon.png`) are generated by `scripts/make-icons.py` — CI
+regenerates them on every run; locally: `python3 scripts/make-icons.py`
+(requires Pillow).
 
 ## License
 
-MIT.
+MIT — UCX Industry project, founded 2023 by Kayan Erkama.

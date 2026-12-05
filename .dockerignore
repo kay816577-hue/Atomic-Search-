@@ -2,4 +2,8 @@ node_modules
 data
 .git
 .github
-PLAN.md
+*.db
+*.db-wal
+*.db-shm
+.env
+docs

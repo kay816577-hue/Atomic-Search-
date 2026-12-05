@@ -1,205 +1,101 @@
-# Atomic Search — Production Deployment
+# Deploying Atomic Search
 
-## Contents
-1. [Docker Compose (recommended)](#1-docker-compose)
-2. [Single VPS without Docker](#2-single-vps)
-3. [Scaling to millions of pages](#3-million-page-deployments)
-4. [Environment variables](#4-environment-variables)
-5. [Operations runbook](#5-operations-runbook)
-6. [Upgrading & migrating data](#6-upgrading)
+## Render (free plan) — recommended path
 
----
+1. Push this repo to GitHub, then in Render: **New → Blueprint**, point it at
+   the repo. `render.yaml` defines the service with a health check on
+   `/api/health`.
+2. Set these env vars in the Render dashboard:
+   - `ADMIN_TOKEN` — `openssl rand -hex 24` (enables the admin API)
+   - `ZAI_API_KEY` — optional, enables Atomic AI
+   - `VIRUSTOTAL_API_KEY` — optional, enables safety verdicts
+   - `GH_INDEX_PAT` — optional; a GitHub **fine-grained** token with
+     **contents:write on this repo only**, so the SQLite index snapshot
+     survives free-tier restarts (restores on boot, pushes every few minutes)
+3. `TRUSTED_PROXY=1` (already set in render.yaml) is important on Render —
+   otherwise rate limiting falls back to one shared bucket.
+4. `RENDER_KEEPALIVE=1` (default in render.yaml) self-pings `/api/health`
+   every 10 min so the free service doesn't spin down after 15 idle minutes.
 
-## 1. Docker Compose
+### Free-plan speed profile (measured on the reference sandbox)
 
-```bash
-git clone https://github.com/kay816577-hue/Atomic-Search-.git
-cd Atomic-Search-
-cp .env.example .env
-```
-
-Minimum edits to `.env`:
-
-```ini
-PGPASSWORD=<strong password>
-TYPESENSE_API_KEY=<random 32+ chars>
-ADMIN_TOKEN=<random 32+ chars>     # admin API is DISABLED until this is set
-```
-
-Start and verify:
-
-```bash
-docker compose up -d
-docker compose ps                  # app, worker, postgres, typesense, redis, backup
-curl -s localhost:3000/api/ready   # {"ready":true,...} once PG+Typesense are up
-curl -s localhost:3000/api/health  # component status
-```
-
-What you get:
-
-| Service | Purpose | Persistence |
-|---|---|---|
-| `app` | HTTP API, frontend, crawler, connector flush loop | `app-data` volume (backups) |
-| `worker` | dedicated crawl workers (scale: `docker compose up -d --scale worker=3`) | — |
-| `postgres` | the index (source of truth), migrations on boot | `pgdata` volume |
-| `typesense` | full-text search index | `tsdata` volume |
-| `redis` | BullMQ queues + search cache | `redisdata` volume |
-| `backup` | `pg_dump` every 6h + retention | `app-data` volume → `./data` bind |
-
-On a single box the `app` service crawls on its own (it attaches a BullMQ
-worker). To dedicate crawling to workers only, set `CRAWLER_ENABLED=0` for the
-`app` service in `docker-compose.yml`.
-
-**Restoring:** `node scripts/restore.mjs data/backups/<file>.dump && npm run reindex`.
-
----
-
-## 2. Single VPS (no Docker)
-
-Requirements: Node 22+, PostgreSQL 14+, Redis 7+ (optional), Typesense 26+.
-
-```bash
-# PostgreSQL
-sudo -u postgres createdb atomic
-sudo -u postgres createuser atomic -P
-
-# Typesense
-mkdir -p /var/lib/typesense && ./typesense-server \
-  --data-dir=/var/lib/typesense --api-key=<KEY> &
-
-# Redis (optional — without it the crawler runs in direct mode)
-redis-server --daemonize yes
-
-# Atomic
-npm install --omit=dev
-cp .env.example .env  # point PGHOST, TYPESENSE_*, REDIS_URL at your services
-npm start
-```
-
-Run under systemd (example):
-
-```ini
-[Unit]
-Description=Atomic Search
-After=network.target postgresql.service
-
-[Service]
-WorkingDirectory=/opt/atomic
-EnvironmentFile=/opt/atomic/.env
-ExecStart=/usr/bin/node server.js
-Restart=always
-User=atomic
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Add a `worker.service` with `ExecStart=/usr/bin/node worker.js` on any machine
-that should share the crawl load — the PostgreSQL frontier hands out
-disjoint work batches.
-
----
-
-## 3. Million-page deployments
-
-Hardware that the stack is tuned for (and benchmarked against — see
-`benchmark-results.md`):
-
-| Corpus | Suggested node | PostgreSQL | Typesense RAM |
-|---|---|---|---|
-| 100k pages | 2 vCPU / 4GB | defaults | 1GB (`TYPESENSE_MEMORY=1024m`) |
-| 500k pages | 4 vCPU / 8GB | defaults + 8GB disk | 2GB |
-| 1–2M pages | 8 vCPU / 16GB | `shared_buffers=2GB`, 40GB+ disk | 4–6GB |
-
-Knobs:
-
-```ini
-TYPESENSE_MAX_TEXT_CHARS=6000    # RAM per document (full text stays in PG)
-PGPOOL_MAX=40                    # more workers → more connections
-CRAWLER_CONCURRENCY=16           # fetch/extract parallelism per worker
-WORKER_REPLICAS=4                # docker compose worker scale
-TYPESENSE_MEMORY=4096m           # typesense container
-```
-
-Sizing rule of thumb: Typesense RAM ≈ documents × (title + description +
-`TYPESENSE_MAX_TEXT_CHARS` average fill) × 1.6. The connector reads pages in
-batches of 500–1000; a full 1M-document reindex runs at the rates recorded in
-`benchmark-results.md` on the reference machine.
-
----
-
-## 4. Environment variables
-
-Complete reference lives in [`.env.example`](../.env.example). Critical ones:
-
-| Variable | Meaning |
+| Operation | Latency |
 |---|---|
-| `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD` | PostgreSQL (required) |
-| `TYPESENSE_HOST/PORT/API_KEY/COLLECTION` | search engine (required) |
-| `REDIS_URL`, `QUEUE_DRIVER` | `auto` falls back to direct crawl mode without Redis |
-| `ADMIN_TOKEN` | enables `/api/admin/*` (disabled while unset) |
-| `ATOMIC_AI_MODEL` | GLM model id (`glm-5.2` default; swap versions freely) |
-| `ZAI_BASE_URL` + `ZAI_API_KEY` | direct OpenAI-compatible GLM endpoint |
-| `GOOGLE_API_KEY` + `GOOGLE_CSE_ID` | Google Programmable Search for Atomic AI |
-| `CRAWLER_*` | politeness, timeouts, sizes, refresh interval, seeds |
-| `EMBEDDINGS_ENABLED` | vector/semantic search (adds RAM per doc) |
+| Boot → healthy | ~1–2 s (npm deps prebuilt, no external services at boot) |
+| `/api/health` | p50 0.9 ms |
+| Search, warm cache | p50 **6 ms** |
+| Search, cold (10 providers, live) | p50 ≈ 1.4 s, worst ≈ 4.3 s (hard 3 s budget + 1.2 s eager-crawl overlap) |
+| Page weight (first search response) | ~28 KB gzipped (was ~122 KB) |
 
-Secrets are only read from the environment. v1's hard-coded VirusTotal key is
-gone; `VIRUSTOTAL_API_KEY` is now optional.
-
----
-
-## 5. Operations runbook
+## Docker
 
 ```bash
-# Liveness / readiness
-curl -s localhost:3000/api/live
-curl -s localhost:3000/api/ready
-
-# Real index statistics (never fabricated — PG + Typesense counts)
-curl -s localhost:3000/api/stats | jq '.pages, .typesenseDocuments, .queue'
-
-# Crawl/queue/connector detail (admin)
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3000/api/admin/stats | jq
-
-# Consistency: PG vs Typesense drift
-curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3000/api/admin/consistency
-
-# Pause/resume crawling, retry dead letters
-curl -XPOST -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3000/api/admin/crawler/pause
-curl -XPOST -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3000/api/admin/retry-dead
-
-# Full Typesense rebuild from PostgreSQL
-npm run reindex
-
-# Backup / restore
-node scripts/backup.mjs --label pre-upgrade
-node scripts/restore.mjs data/backups/<file>.dump
+docker compose up -d --build     # http://localhost:3000
 ```
 
-Failure behavior (verified by integration tests):
+- Non-root container, `/data` volume for `atomic.db`, built-in HEALTHCHECK.
+- Or plain `docker run`: mount a volume at `/data`, publish `PORT`.
 
-- **Typesense down** → searches return a JSON error (never a 500 crash); the
-  outbox retains every document; on return, pending work flushes automatically.
-- **Redis down** → crawler switches to direct in-process mode (degraded, logged
-  on `/api/health`); search cache falls back to L1 in-process.
-- **PostgreSQL down** → `/api/ready` goes 503; app retries with backoff.
-
----
-
-## 6. Upgrading
-
-**From v1 (SQLite + GitHub snapshots):** v4 migrates automatically on first
-boot — if a legacy `data/atomic.db` (or `data.db`) exists and PostgreSQL is
-empty, every page is moved into PostgreSQL and queued for Typesense, and the
-file is renamed `*.db.migrated`. GitHub snapshot sync is off by default
-(`GH_INDEX_SYNC=0`); PostgreSQL volumes + backups replace it.
+## Bare VPS
 
 ```bash
-# Inspect first:
-node scripts/migrate-sqlite.mjs --dry-run
+npm install
+DATA_DIR=/var/lib/atomic PORT=3000 node server.js   # systemd unit recommended
 ```
 
-**Between v4 versions:** `docker compose pull && docker compose up -d` —
-migrations run on boot, data volumes persist, and a pre-upgrade backup is one
-command away.
+## Index persistence options
+
+| Mode | Config | Behaviour |
+|---|---|---|
+| Volume | mount `DATA_DIR` | Plain local persistence |
+| GitHub branch | `GH_INDEX_PAT`, `GH_INDEX_REPO`, `GH_INDEX_BRANCH` | Snapshot restore at boot + periodic push (Render free tier has no disk) |
+| Neither | — | Index rebuilds organically from searches + seeds |
+
+Old databases (v1–v3 schema) are migrated in place on first boot.
+
+## AI setup
+
+Any OpenAI-compatible chat endpoint works:
+
+```bash
+ZAI_API_KEY=...            # https://api.z.ai/api/paas/v4 (GLM)
+# or
+OPENAI_API_KEY=...
+OPENAI_API_BASE=https://api.z.ai/api/paas/v4
+ATOMIC_AI_MODEL=glm-5.2
+```
+
+Without keys, `/api/ai/status` reports `configured:false` and the UI hides
+the assistant — answers are never faked. The model name degrades gracefully
+through real GLM models (`glm-4.6`, `glm-4.5-air`, `glm-4-flash`) if the
+endpoint rejects the configured name.
+
+## Operations runbook
+
+```bash
+# Index counters (real numbers, never faked)
+curl -s $URL/api/stats | jq
+
+# Force a snapshot push
+curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" $URL/api/admin/push-index
+
+# Prune junk pages (error walls, thin bodies, dead queue rows)
+curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" $URL/api/admin/prune-index
+
+# Wipe the index (cache + submissions survive)
+curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" $URL/api/admin/clear-index
+```
+
+Graceful shutdown: SIGTERM closes the HTTP server and stops the crawler;
+SQLite WAL keeps every committed page. Kubernetes/Compose restarts are safe.
+
+## Smoke-testing a deployment
+
+```bash
+npm run smoke          # boots a second instance locally and runs 18 checks
+```
+
+Checks cover: health/ready, favicon.ico + favicon.svg content types, strict
+CSP + security headers, search shape, stats truthfulness, submit validation,
+image-relay SSRF guards, favicon relay validation, AI status/chat behaviour,
+admin auth, NSFW refusal, v1 attribution and the storage round-trip.

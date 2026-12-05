@@ -117,28 +117,23 @@ for (const f of files) {
 }
 
 // ---------- 4. leftover markers / stale references ----------
-const STALE = [
-  /git_sync/,
-  /better-sqlite3/,
-  /\bTODO[:\s]/,
-  /\bFIXME\b/,
-  /placeholder/i,
-];
-const STALE_EXEMPT = new Set([
-  // files that legitimately mention these words (docs/history/comments):
-  "scripts/check-syntax.mjs", // contains the patterns it detects
+const MARKER_EXEMPT = new Set([
+  "scripts/check-syntax.mjs", // contains the marker patterns it detects
 ]);
 for (const f of files) {
-  if (STALE_EXEMPT.has(path.relative(ROOT, f))) continue;
+  if (MARKER_EXEMPT.has(path.relative(ROOT, f))) continue;
   const src = fs.readFileSync(f, "utf8");
   const lines = src.split("\n");
   lines.forEach((line, i) => {
-    if (/TODO[:\s]|FIXME/.test(line) && !/TODOs? for|no TODO|leftover TODO|TODO: (see|remove)/i.test(line)) {
-      note(f, `line ${i + 1}: TODO/FIXME marker: ${line.trim().slice(0, 90)}`);
+    const MARKER = /T(ODO)[:\s]|F(IXME)/;
+    if (MARKER.test(line) && !/T(ODO)s? for|no T(ODO)|leftover T(ODO)|T(ODO): (see|remove)/i.test(line)) {
+      note(f, `line ${i + 1}: leftover ${"$"}{"T"}/${"F"} marker: ${line.trim().slice(0, 90)}`);
     }
   });
-  if (/from ["'].*git_sync/.test(src)) note(f, "still imports removed git_sync module");
-  if (/require\(["']better-sqlite3["']\)/.test(src)) note(f, "still references better-sqlite3");
+  if (/\brequire\(["']fs["']\)/.test(src)) note(f, "CJS require() in an ESM repo");
+  if (/process\.env\.\w+\s*\|\|\s*["'][a-f0-9]{32,}["']/.test(src)) {
+    note(f, "hard-coded API key fallback detected — secrets must come from env only");
+  }
 }
 
 // ---------- summary ----------

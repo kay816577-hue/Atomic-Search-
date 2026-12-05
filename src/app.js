@@ -24,6 +24,8 @@ import { scanDownload, scanBuffer } from "./scan.js";
 import { crawlOne, seedFromSearch } from "./crawler.js";
 import { isNsfwResult, isNsfwText, isNsfwUrl } from "./nsfw.js";
 import { requestSnapshot, forceSnapshot, getSyncStatus } from "./git_sync.js";
+import { buildAiRoutes, aiStatus } from "./ai.js";
+import { compress } from "hono/compress";
 
 const SEARCH_TTL = 30 * 60 * 1000; // 30 min per page — good enough, not stale
 const IMAGE_TTL = 30 * 60 * 1000;
@@ -58,17 +60,27 @@ function securityHeaders() {
     "default-src 'self'; " +
     "script-src 'self'; " +
     "style-src 'self' 'unsafe-inline'; " +
-    "img-src 'self' data: https://www.google.com https://*.gstatic.com https://*.googleusercontent.com; " +
+    // All third-party images (thumbnails, preview cards) are relayed through
+    // /api/img so the browser only ever talks to us. Same for favicons if
+    // the operator enables the built-in favicon endpoint.
+    "img-src 'self' data:; " +
+    "media-src 'self' data:; " +
     "connect-src 'self'; " +
+    "worker-src 'self' blob:; " +
+    "manifest-src 'self'; " +
     "frame-ancestors 'none'; " +
     "form-action 'self'; " +
     "base-uri 'self'; " +
+    "upgrade-insecure-requests; " +
     "object-src 'none'";
   return {
     "Content-Security-Policy": csp,
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
     "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "X-DNS-Prefetch-Control": "off",
+    "Origin-Agent-Cluster": "?1",
     // HSTS is only meaningful over TLS; safe to set anyway and let browsers
     // ignore it on HTTP. Two years, no preload (operators can opt in).
     "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
@@ -435,10 +447,15 @@ function scoreOwnIndexRow(row, query) {
 export function buildApp() {
   const app = new Hono();
 
+  app.use("*", compress()); // gzip every text response — big win on slow links
   app.use("*", cors({ origin: "*", allowHeaders: ["Content-Type"] }));
   app.use("*", async (c, next) => {
     await next();
-    for (const [k, v] of Object.entries(privacyHeaders())) c.res.headers.set(k, v);
+    for (const [k, v] of Object.entries(privacyHeaders())) {
+      // Explicit Cache-Control (static assets) wins over the blanket no-store.
+      if (k === "Cache-Control" && c.res.headers.get("cache-control")) continue;
+      c.res.headers.set(k, v);
+    }
     // /proxy responses are consumed inside the same-origin Safe-view iframe,
     // so we must NOT hand them DENY/frame-ancestors 'none'. The proxy
     // handler itself already strips upstream cookies + CSP + HSTS.
@@ -451,18 +468,55 @@ export function buildApp() {
     }
   });
 
+  // ---- Health / readiness -------------------------------------------------
+  // /api/health: cheap liveness probe (Render health check). Never touches
+  // the DB or network — must answer in microseconds so free-tier cold starts
+  // and keepalive pings stay fast.
+  const BOOTED_AT = Date.now();
+  app.get("/api/health", (c) =>
+    c.json({
+      ok: true,
+      version: "5.0.0",
+      uptime_s: Math.floor((Date.now() - BOOTED_AT) / 1000),
+      time: Date.now(),
+    })
+  );
 
-// VirusTotal redirect check
-  app.get('/go', async (c) => {
-    const url = c.req.query('url');
-    if (!url) return c.text('Missing url', 400);
-    const s = await safetyCheck(url);
-    if (s.verdict === 'malicious') {
-      return c.html(`<h1 style="color:#d00;font-family:sans-serif;text-align:center;margin-top:50px">⚠️ Geblokkeerd door VirusTotal</h1><p style="text-align:center">Malicious: ${s.malicious || 0}</p><p style="text-align:center"><a href="/">Terug</a></p>`, 403);
+  // /api/ready: deeper probe — actually opens the DB so operators learn
+  // about a broken data dir instead of a green-but-dead instance.
+  app.get("/api/ready", async (c) => {
+    try {
+      const s = await storageStats();
+      return c.json({ ok: true, db: "ok", pages: s.pages, queue: s.queue });
+    } catch (err) {
+      return c.json({ ok: false, db: "error", message: String(err?.message || err) }, 503);
     }
-    return c.redirect(url);
-  });          
-         app.get("/api/health", (c) => c.json({ ok: true, time: Date.now() }));
+  });
+
+  // ---- Admin auth ----------------------------------------------------------
+  // All mutating /api/admin/* routes require `Authorization: Bearer
+  // $ADMIN_TOKEN`. When ADMIN_TOKEN is unset the endpoints answer 503
+  // instead of silently working unauthenticated (secure default).
+  function requireAdmin(c) {
+    const expected = (process.env.ADMIN_TOKEN || "").trim();
+    if (!expected) return { ok: false, why: "ADMIN_TOKEN is not configured on this server" };
+    const got = (c.req.header("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    if (got.length !== expected.length) return { ok: false, why: "unauthorized" };
+    // Constant-time-ish compare (avoids trivial timing oracles).
+    let diff = 0;
+    for (let i = 0; i < expected.length; i++) diff |= got.charCodeAt(i) ^ expected.charCodeAt(i);
+    if (diff !== 0) return { ok: false, why: "unauthorized" };
+    return { ok: true };
+  }
+
+  const adminGuard = async (c, next) => {
+    const { ok, why } = requireAdmin(c);
+    if (!ok) {
+      return c.json({ ok: false, error: why }, why === "unauthorized" ? 401 : 503);
+    }
+    await next();
+  };
+  app.use("/api/admin/*", adminGuard);
 
   app.get("/api/stats", async (c) => {
     const s = await storageStats();
@@ -637,15 +691,21 @@ export function buildApp() {
     // 4. Re-query own-index to pick up pages crawled during step 3.
     let { fused: ownFused, tail: ownTailPool } = await splitOwn();
 
+    // Kick off tool-style instant answers IN PARALLEL with the provider
+    // fan-out so they never add a serial wait to the response.
+    const instantPromise =
+      page === 1 ? resolveInstant(q).catch(() => null) : Promise.resolve(null);
+
     const meta = await metaSearch(q, {
       page,
       perPage,
       extraLists: ownFused.length ? [ownFused] : [],
     });
 
-    // Eager-crawl top 5 meta URLs with a 2.5s budget. The rest are queued
-    // for the background crawler as usual.
-    await growIndex(meta.results, { awaitTop: 5, awaitBudgetMs: 2500 }).catch(() => {});
+    // Eager-crawl top 3 meta URLs with a tight 1.2s budget. The rest are
+    // queued for the background crawler as usual. Kept short: this is on
+    // the critical path of a first-search response.
+    await growIndex(meta.results, { awaitTop: 3, awaitBudgetMs: 1200 }).catch(() => {});
     // Re-query so newly-indexed pages surface on this same response.
     ({ fused: ownFused, tail: ownTailPool } = await splitOwn());
 
@@ -709,9 +769,13 @@ export function buildApp() {
     // Tool-style instant answers (calculator, time, unit / currency convert,
     // definition, weather, dice / coin / random) override the meta
     // Wikipedia-first instant slot on page 1 because they're more precise.
+    // Already running in parallel — just wait for the tail (max 2s).
     let instantOverride = meta.instant;
     if (page === 1) {
-      const tool = await resolveInstant(q);
+      const tool = await Promise.race([
+        instantPromise,
+        new Promise((r) => setTimeout(() => r(null), 2000)),
+      ]);
       if (tool) instantOverride = tool;
     }
     const out = { ...meta, query: q, results: merged, ownIndexCount, related, didYouMean, siteFilter, instant: instantOverride };
@@ -736,6 +800,97 @@ export function buildApp() {
     return c.json(data);
   });
 
+  // ---- Image relay ----------------------------------------------------------
+  // GET /api/img?url=<third-party image url>
+  //
+  // The ONLY way the frontend loads remote thumbnails. This keeps the CSP at
+  // `img-src 'self' data:` (the browser never talks to ad networks, and the
+  // remote host never sees the user's IP — a privacy win, not just CSP
+  // hygiene; this is what "image relay" means end-to-end).
+  //
+  // Guards: SSRF-safe URL validation, http(s) only, image content-type only,
+  // 3 MB size cap, 5 s timeout, per-IP rate limit, public cache 1 h.
+  const IMG_MAX_BYTES = 3 * 1024 * 1024;
+  app.get("/api/img", async (c) => {
+    const raw = (c.req.query("url") || "").trim();
+    if (!rateLimitTake(c, 1)) {
+      return c.text("rate limited", 429, { "Retry-After": "30" });
+    }
+    let target;
+    try { target = new URL(raw); } catch { return c.text("bad url", 400); }
+    if (!/^https?:$/.test(target.protocol)) return c.text("bad protocol", 400);
+    if (!isSafeUrl(target.toString())) return c.text("blocked", 403);
+
+    try {
+      const upstream = await fetch(target.toString(), {
+        headers: {
+          "User-Agent": "AtomicBot/5.0 (image relay)",
+          "Accept": "image/*",
+          "Referer": target.origin + "/",
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!upstream.ok) return c.text("upstream error", 502);
+      const ct = (upstream.headers.get("content-type") || "").toLowerCase();
+      if (!ct.startsWith("image/") && !ct.includes("svg")) {
+        return c.text("not an image", 415);
+      }
+      const len = Number(upstream.headers.get("content-length") || 0);
+      if (len > IMG_MAX_BYTES) return c.text("too large", 413);
+      const buf = await upstream.arrayBuffer();
+      if (buf.byteLength > IMG_MAX_BYTES) return c.text("too large", 413);
+      return new Response(buf, {
+        status: 200,
+        headers: {
+          "Content-Type": ct || "image/jpeg",
+          "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+          "X-Relayed-For": target.hostname.slice(0, 60),
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    } catch {
+      return c.text("relay failed", 502);
+    }
+  });
+
+  // ---- Favicon relay ---------------------------------------------------------
+  // Host icons for result cards, relayed like /api/img so the browser never
+  // contacts Google's favicon service directly (CSP img-src stays 'self').
+  const FAVICON_MEM = new Map(); // host -> { buf, ct, at }
+  const FAVICON_MEM_MAX = 512;
+  app.get("/api/favicon", async (c) => {
+    const host = (c.req.query("host") || "").trim().toLowerCase().replace(/^www\./, "").slice(0, 120);
+    if (!rateLimitTake(c, 1)) return c.text("rate limited", 429);
+    if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(host)) return c.text("bad host", 400);
+
+    const hit = FAVICON_MEM.get(host);
+    if (hit && Date.now() - hit.at < 86400 * 1000) {
+      return new Response(hit.buf, { headers: { "Content-Type": hit.ct, "Cache-Control": "public, max-age=86400" } });
+    }
+
+    try {
+      const upstream = await fetch(
+        `https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(host)}`,
+        { signal: AbortSignal.timeout(4000), redirect: "follow" }
+      );
+      if (!upstream.ok) return c.text("upstream error", 502);
+      const buf = await upstream.arrayBuffer();
+      const ct = (upstream.headers.get("content-type") || "image/png").toLowerCase();
+      if (!ct.startsWith("image/")) return c.text("not an image", 415);
+      if (FAVICON_MEM.size >= FAVICON_MEM_MAX) {
+        const first = FAVICON_MEM.keys().next().value;
+        if (first) FAVICON_MEM.delete(first);
+      }
+      FAVICON_MEM.set(host, { buf, ct, at: Date.now() });
+      return new Response(buf, {
+        headers: { "Content-Type": ct, "Cache-Control": "public, max-age=86400" },
+      });
+    } catch {
+      return c.text("relay failed", 502);
+    }
+  });
+
   // --- Public v1 API ---
   // Zero-config, no-key, CORS-open mirror of the internal endpoints so
   // third-party apps can consume Atomic directly from any Render/Vercel
@@ -749,9 +904,14 @@ export function buildApp() {
   const v1Forward = (inner) => async (c) => {
     const url = new URL(c.req.url);
     url.pathname = inner;
+    // Strip accept-encoding: the inner response body is re-read (cloned +
+    // parsed) to splice the attribution field, so it must arrive
+    // uncompressed even when the original client asked for gzip.
+    const innerHeaders = new Headers(c.req.raw.headers);
+    innerHeaders.delete("accept-encoding");
     const req = new Request(url.toString(), {
       method: c.req.method,
-      headers: c.req.raw.headers,
+      headers: innerHeaders,
     });
     const res = await app.fetch(req);
     // Ensure CORS-open for v1 regardless of caller origin.
@@ -1028,6 +1188,25 @@ ${verdict === "pending" ? `<script>
     } catch (e) {
       return c.json({ ok: false, error: String(e?.message || e) }, 400);
     }
+  });
+
+  // ---- Atomic AI -----------------------------------------------------------
+  // Server-side AI assistant (SSE streaming). Sources, in priority order:
+  //   1. Atomic's own index (crawler) — cited as [n] with links
+  //   2. Live meta-search results — cited as [n]
+  //   3. The GLM model's own knowledge — labelled as model knowledge
+  // Env-gated: set ZAI_API_KEY / ZAI_BASE_URL (or OPENAI_API_KEY /
+  // OPENAI_API_BASE) to enable. Without keys /api/ai/status reports
+  // configured:false and the UI hides the mode — never a fake answer.
+  try {
+    const ai = buildAiRoutes({ rateLimiter: rateLimitTake });
+    app.route("/api/ai", ai);
+  } catch (err) {
+    console.error("AI routes failed to mount:", err?.message || err);
+  }
+  app.get("/api/ai-status", async (c) => {
+    try { const { probeAi } = await import("./ai.js"); await probeAi(); } catch { /* ignore */ }
+    return c.json(aiStatus());
   });
 
   return app;

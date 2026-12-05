@@ -1,185 +1,389 @@
-// Client-side AI mode: lazy-loads @xenova/transformers from jsdelivr,
-// runs a small instruct model (Qwen2.5-0.5B-Instruct, INT4/Q4) entirely
-// in the browser. Grounds answers on the current result snippets.
+// Atomic AI — server-side assistant client (SSE).
 //
-// Strict constraints:
-//   - Off by default. Toggle in Settings ("setting-ai") enables it.
-//   - Never runs on page load. Only runs when user clicks "Ask AI" and
-//     confirms the download prompt.
-//   - Cached forever after first download (service worker + browser cache).
-//   - No network calls beyond the model download + tokenizer fetch.
-//   - Falls back gracefully if WebGPU/WebAssembly fails (shows error,
-//     does not crash page).
+// The model runs on the Atomic server (GLM via an OpenAI-compatible API).
+// Nothing is downloaded into the browser, no third-party JS is loaded, the
+// CSP stays locked to 'self'. Answers stream in token-by-token with real
+// citations [n]; the sources panel links every citation it references.
+//
+// Privacy: the chat request carries only the message + short history. The
+// server never logs it; conversations live under a random id this browser
+// keeps in localStorage and can be deleted from the panel at any time.
 
 (function () {
   "use strict";
 
-  const KEY_ENABLED = "atomic:ai:enabled";
-  // Using a very small model so the download is bearable and inference
-  // fits in <300MB RAM on a modest laptop.
-  const MODEL_ID = "Xenova/Qwen2.5-0.5B-Instruct";
+  var KEY_ENABLED = "atomic:ai:enabled";
+  var KEY_CONV = "atomic:ai:conversation";
+  var KEY_CONV_LIST = "atomic:ai:conversations";
 
-  let pipelinePromise = null;   // lazy-init
-  let currentResults = [];      // set by AtomicResults (search page)
-  let isGenerating = false;
+  var state = {
+    configured: false,
+    conversationId: null,
+    currentResults: [],
+    isGenerating: false,
+    statusChecked: false,
+  };
+
+  function $(id) { return document.getElementById(id); }
 
   function isEnabled() {
-    try { return localStorage.getItem(KEY_ENABLED) === "1"; } catch { return false; }
+    try { return localStorage.getItem(KEY_ENABLED) === "1"; } catch (e) { return false; }
   }
-
   function setEnabled(v) {
-    try { localStorage.setItem(KEY_ENABLED, v ? "1" : "0"); } catch { /* ignore */ }
+    try { localStorage.setItem(KEY_ENABLED, v ? "1" : "0"); } catch (e) {}
+    document.dispatchEvent(new Event("atomic:ai-toggled"));
   }
 
-  async function loadPipeline(onStatus) {
-    if (pipelinePromise) return pipelinePromise;
-
-    pipelinePromise = (async () => {
-      onStatus && onStatus("Loading transformers.js…");
-      const mod = await import(
-        "https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/+esm"
-      );
-      const { pipeline, env } = mod;
-      env.allowLocalModels = false;
-      env.useBrowserCache = true;
-
-      onStatus && onStatus("Downloading model (~180 MB, cached forever)…");
-
-      const gen = await pipeline("text-generation", MODEL_ID, {
-        quantized: true,
-        progress_callback: (p) => {
-          if (p?.status === "progress" && p.file && p.progress != null) {
-            const pct = Math.round(p.progress);
-            onStatus && onStatus(`Downloading ${p.file}: ${pct}%`);
-          }
-        },
-      });
-
-      onStatus && onStatus("Model ready.");
-      return gen;
-    })().catch((err) => {
-      pipelinePromise = null;
-      onStatus && onStatus(`Failed: ${err?.message || "unknown error"}`);
-      throw err;
-    });
-
-    return pipelinePromise;
+  function myConversations() {
+    try { return JSON.parse(localStorage.getItem(KEY_CONV_LIST) || "[]"); } catch (e) { return []; }
+  }
+  function rememberConversation(id, title) {
+    try {
+      var list = myConversations().filter(function (c) { return c.id !== id; });
+      list.unshift({ id: id, title: title || "Chat", at: Date.now() });
+      localStorage.setItem(KEY_CONV_LIST, JSON.stringify(list.slice(0, 20)));
+      localStorage.setItem(KEY_CONV, id);
+    } catch (e) {}
+  }
+  function forgetConversation(id) {
+    try {
+      localStorage.setItem(KEY_CONV_LIST, JSON.stringify(
+        myConversations().filter(function (c) { return c.id !== id; })
+      ));
+      if (localStorage.getItem(KEY_CONV) === id) localStorage.removeItem(KEY_CONV);
+    } catch (e) {}
   }
 
-  function buildPrompt(question, results) {
-    const ctx = (results || []).slice(0, 5).map((r, i) =>
-      `[${i + 1}] ${r.title || r.host || ""}\n${(r.snippet || "").slice(0, 300)}`
-    ).join("\n\n");
-    return (
-      "You are a concise search assistant. Use the numbered sources below " +
-      "to answer. If the answer is not in the sources, say you don't know.\n\n" +
-      "SOURCES:\n" + ctx + "\n\nQUESTION: " + question + "\nANSWER:"
-    );
+  // ---- status probe ----------------------------------------------------
+  async function checkStatus() {
+    if (state.statusChecked) return state.configured;
+    state.statusChecked = true;
+    try {
+      var r = await fetch("/api/ai/status");
+      var s = await r.json();
+      state.configured = !!(s && s.configured);
+    } catch (e) { state.configured = false; }
+    updateChrome();
+    return state.configured;
   }
 
-  function renderMsg(role, text) {
-    const box = document.getElementById("ai-messages");
+  function updateChrome() {
+    var chip = document.querySelector("#ai-modal .ai-chip");
+    if (chip) {
+      chip.textContent = state.configured
+        ? "server-side · private"
+        : "not configured on this server";
+      chip.title = state.configured
+        ? "Runs on the Atomic server. Your chat is never logged."
+        : "The operator needs to set ZAI_API_KEY to enable Atomic AI.";
+    }
+    var status = $("ai-status");
+    if (status && state.configured && !status.dataset.custom) {
+      status.textContent = "Answers stream with citations from Atomic's index and the live web.";
+    }
+    var toggle = $("setting-ai");
+    if (toggle) {
+      toggle.disabled = !state.configured;
+      toggle.closest(".toggle")?.classList.toggle("ai-off", !state.configured);
+    }
+    var askBtns = document.querySelectorAll("[data-ask-ai]");
+    askBtns.forEach(function (b) { b.hidden = !state.configured; });
+  }
+
+  // ---- rendering ---------------------------------------------------------
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/\"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function renderMsg(role, html) {
+    var box = $("ai-messages");
     if (!box) return null;
-    const div = document.createElement("div");
+    var div = document.createElement("div");
     div.className = "ai-msg ai-msg-" + role;
-    div.textContent = text;
+    div.innerHTML = html;
     box.appendChild(div);
     box.scrollTop = box.scrollHeight;
     return div;
   }
 
+  function renderSources(sources, intoEl) {
+    if (!sources || !sources.length || !intoEl) return;
+    var host = function (u) { try { return new URL(u).hostname.replace(/^www\./, ""); } catch (e) { return u; } };
+    var html = '<div class="ai-sources-title">Sources</div><ul class="ai-sources">';
+    sources.forEach(function (s) {
+      html += '<li><span class="ai-cite">[' + s.n + ']</span> ' +
+        '<a href="/go?url=' + encodeURIComponent(s.url) + '" target="_top" rel="noreferrer noopener">' +
+        esc(s.title || host(s.url)) + "</a>" +
+        ' <span class="ai-engine">' + esc(s.engine || "") + "</span></li>";
+    });
+    html += "</ul>";
+    intoEl.innerHTML = html;
+  }
+
+  // Inline [n] markers in the answer text become clickable citation chips.
+  function linkifyCitations(text, sources) {
+    var safe = esc(text);
+    if (!sources || !sources.length) return safe;
+    return safe.replace(/\[(\d+)\]/g, function (m, n) {
+      var s = sources.find(function (x) { return String(x.n) === n; });
+      if (!s) return m;
+      return '<a class="ai-cite-chip" href="/go?url=' + encodeURIComponent(s.url) +
+        '" target="_top" rel="noreferrer noopener" title="' + esc(s.title || s.url) + '">[' + n + "]</a>";
+    });
+  }
+
+  // Simple markdown-ish rendering: bold, links, code, bullets.
+  function mdLite(text) {
+    var t = esc(text);
+    t = t.replace(/```([\s\S]*?)```/g, function (m, code) { return "<pre><code>" + code + "</code></pre>"; });
+    t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
+    t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, function (m, label, url) {
+      return '<a href="/go?url=' + encodeURIComponent(url) + '" target="_top" rel="noreferrer noopener">' + label + "</a>";
+    });
+    t = t.replace(/^- (.*)$/gm, "<li>$1</li>").replace(/(<li>[\s\S]*?<\/li>)/g, "<ul>$1</ul>");
+    t = t.replace(/\n{2,}/g, "</p><p>").replace(/\n/g, "<br/>");
+    return "<p>" + t + "</p>";
+  }
+
+  // ---- ask (SSE) ----------------------------------------------------------
   async function ask(question) {
-    const statusEl = document.getElementById("ai-status");
-    const setStatus = (t) => { if (statusEl) statusEl.textContent = t; };
+    if (state.isGenerating) return;
+    if (!state.configured) {
+      openPanel();
+      var st = $("ai-status");
+      if (st) { st.dataset.custom = "1"; st.textContent = "Atomic AI is not configured on this server yet — the operator needs to set ZAI_API_KEY."; }
+      return;
+    }
+    state.isGenerating = true;
+    openPanel();
+    var status = $("ai-status");
+    var sendBtn = $("ai-send");
+    if (status) { status.dataset.custom = "1"; status.textContent = "Searching Atomic's index, then thinking…"; }
+    if (sendBtn) sendBtn.disabled = true;
 
-    if (isGenerating) return;
-    isGenerating = true;
-
-    renderMsg("user", question);
-    const thinking = renderMsg("assistant", "…");
+    renderMsg("user", esc(question));
+    var answerEl = renderMsg("assistant", '<div class="ai-streaming"><span class="loading"></span></div>');
+    var sourcesEl = null;
 
     try {
-      const gen = await loadPipeline(setStatus);
-      setStatus("Generating…");
-      const prompt = buildPrompt(question, currentResults);
-      const out = await gen(prompt, {
-        max_new_tokens: 220,
-        temperature: 0.3,
-        do_sample: true,
-        return_full_text: false,
+      var res = await fetch("/api/ai/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversationId: state.conversationId || undefined,
+          message: question,
+          history: [],
+        }),
       });
-      const text = (out?.[0]?.generated_text || "").trim() || "(no answer)";
-      if (thinking) thinking.textContent = text;
-      setStatus("Ready.");
+
+      if (!res.ok || !res.body) {
+        var err = await res.json().catch(function () { return {}; });
+        throw new Error(err.message || "AI request failed (" + res.status + ")");
+      }
+
+      var reader = res.body.getReader();
+      var dec = new TextDecoder();
+      var buf = "";
+      var text = "";
+
+      for (;;) {
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        buf += dec.decode(chunk.value, { stream: true });
+        var parts = buf.split("\n\n");
+        buf = parts.pop() || "";
+        for (var i = 0; i < parts.length; i++) {
+          var block = parts[i];
+          var evMatch = block.match(/^event:\s*(\w+)/m);
+          var dataMatch = block.match(/^data:\s*(.*)$/m);
+          if (!evMatch || !dataMatch) continue;
+          var ev = evMatch[1];
+          var data;
+          try { data = JSON.parse(dataMatch[1]); } catch (e) { continue; }
+
+          if (ev === "meta") {
+            state.conversationId = data.conversationId;
+            rememberConversation(data.conversationId, question.slice(0, 60));
+            if (data.sources && data.sources.length) {
+              sourcesEl = renderMsg("sources", "");
+              renderSources(data.sources, sourcesEl);
+            }
+          } else if (ev === "delta") {
+            text += data.text || "";
+            if (answerEl) {
+              answerEl.innerHTML = '<div class="ai-answer-body">' + mdLite(text) + "</div>";
+              boxScroll();
+            }
+            if (status) status.textContent = "Generating…";
+          } else if (ev === "done") {
+            if (answerEl) {
+              answerEl.innerHTML =
+                '<div class="ai-answer-body">' + linkifyCitations(text, data.sources) + "</div>" +
+                (data.model ? '<div class="ai-model-line">model: ' + esc(data.model) + "</div>" : "");
+            }
+            if (status) status.textContent = "Ready.";
+          } else if (ev === "error") {
+            if (answerEl) answerEl.innerHTML = '<div class="ai-error">AI error: ' + esc(data.message || "unknown") + "</div>";
+            if (status) status.textContent = "Error.";
+          }
+        }
+      }
+      if (!text) {
+        if (answerEl) answerEl.innerHTML = '<div class="ai-error">(no answer returned)</div>';
+        if (status) status.textContent = "No answer.";
+      }
     } catch (err) {
-      if (thinking) thinking.textContent =
-        "Error: " + (err?.message || "failed to run model");
+      if (answerEl) answerEl.innerHTML = '<div class="ai-error">' + esc(err.message || "failed") + "</div>";
+      if (status) status.textContent = "Error.";
     } finally {
-      isGenerating = false;
+      state.isGenerating = false;
+      if (sendBtn) sendBtn.disabled = false;
+      boxScroll();
     }
   }
 
+  function boxScroll() {
+    var box = $("ai-messages");
+    if (box) box.scrollTop = box.scrollHeight;
+  }
+
+  // ---- conversations UI ------------------------------------------------------
+  function renderConversationList() {
+    var box = $("ai-conversations");
+    if (!box) return;
+    var list = myConversations();
+    if (!list.length) { box.innerHTML = '<p class="hint">No conversations yet.</p>'; return; }
+    box.innerHTML = list.map(function (c) {
+      return '<div class="ai-conv" data-id="' + esc(c.id) + '">' +
+        '<button type="button" class="ai-conv-open">' + esc(c.title || "Chat") + "</button>" +
+        '<button type="button" class="ai-conv-del" title="Delete conversation" aria-label="Delete">×</button>' +
+        "</div>";
+    }).join("");
+  }
+
+  async function openConversation(id) {
+    try {
+      var r = await fetch("/api/ai/conversations/" + encodeURIComponent(id));
+      if (!r.ok) { forgetConversation(id); renderConversationList(); return; }
+      var conv = await r.json();
+      state.conversationId = conv.id;
+      rememberConversation(conv.id, conv.title);
+      var box = $("ai-messages");
+      if (box) box.innerHTML = "";
+      (conv.messages || []).forEach(function (m) {
+        if (m.role === "user") renderMsg("user", esc(m.content));
+        else if (m.role === "assistant") {
+          renderMsg("assistant", '<div class="ai-answer-body">' + mdLite(m.content) + "</div>");
+          if (m.sources) {
+            var src = renderMsg("sources", "");
+            renderSources(m.sources, src);
+          }
+        }
+      });
+      boxScroll();
+    } catch (e) {}
+  }
+
+  // ---- panel ------------------------------------------------------------------
   function openPanel() {
-    const m = document.getElementById("ai-modal");
+    var m = $("ai-modal");
     if (!m) return;
     m.hidden = false;
     document.documentElement.style.overflow = "hidden";
-    const input = document.getElementById("ai-input");
-    setTimeout(() => input?.focus(), 50);
+    renderConversationList();
+    setTimeout(function () { $("ai-input")?.focus(); }, 50);
   }
-
   function closePanel() {
-    const m = document.getElementById("ai-modal");
+    var m = $("ai-modal");
     if (!m) return;
     m.hidden = true;
     document.documentElement.style.overflow = "";
   }
+  function newConversation() {
+    state.conversationId = null;
+    try { localStorage.removeItem(KEY_CONV); } catch (e) {}
+    var box = $("ai-messages");
+    if (box) box.innerHTML = "";
+    var st = $("ai-status");
+    if (st) { st.dataset.custom = "1"; st.textContent = "New conversation — ask anything."; }
+  }
 
   function hookSettingToggle() {
-    const t = document.getElementById("setting-ai");
+    var t = $("setting-ai");
     if (!t) return;
     t.checked = isEnabled();
-    t.addEventListener("change", () => {
-      setEnabled(!!t.checked);
-      // Re-render any "Ask AI" CTAs based on new state.
-      document.dispatchEvent(new Event("atomic:ai-toggled"));
-    });
+    t.addEventListener("change", function () { setEnabled(!!t.checked); });
   }
 
   function hookFormAndClose() {
-    const form = document.getElementById("ai-form");
+    var form = $("ai-form");
     if (form) {
-      form.addEventListener("submit", (e) => {
+      form.addEventListener("submit", function (e) {
         e.preventDefault();
-        const input = document.getElementById("ai-input");
-        const q = (input?.value || "").trim();
+        var input = $("ai-input");
+        var q = (input?.value || "").trim();
         if (!q) return;
         input.value = "";
         ask(q);
       });
     }
-    const modal = document.getElementById("ai-modal");
+    var modal = $("ai-modal");
     if (modal) {
-      modal.addEventListener("click", (e) => {
+      modal.addEventListener("click", function (e) {
         if (e.target === modal) closePanel();
         if (e.target.closest?.(".modal-close")) closePanel();
+        var del = e.target.closest?.(".ai-conv-del");
+        if (del) {
+          var id = del.closest(".ai-conv")?.dataset.id;
+          if (id) {
+            fetch("/api/ai/conversations/" + encodeURIComponent(id), { method: "DELETE" })
+              .catch(function () {});
+            forgetConversation(id);
+            renderConversationList();
+          }
+          return;
+        }
+        var open = e.target.closest?.(".ai-conv-open");
+        if (open) {
+          var cid = open.closest(".ai-conv")?.dataset.id;
+          if (cid) openConversation(cid);
+        }
       });
     }
+    var newBtn = $("ai-new");
+    if (newBtn) newBtn.addEventListener("click", newConversation);
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
+  document.addEventListener("DOMContentLoaded", function () {
     hookSettingToggle();
     hookFormAndClose();
+    checkStatus();
+    try { state.conversationId = localStorage.getItem(KEY_CONV) || null; } catch (e) {}
+    // Any element with data-ask-ai opens the assistant panel.
+    document.querySelectorAll("[data-ask-ai]").forEach(function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.preventDefault();
+        openPanel();
+      });
+      btn.hidden = false; // visibility refined once the status probe returns
+    });
+    checkStatus().then(function (ok) {
+      document.querySelectorAll("[data-ask-ai]").forEach(function (b) { b.hidden = !ok; });
+    });
   });
 
-  // Expose a small API for features.js / results rendering to add an
-  // "Ask AI" button when AI mode is on.
+  // Public surface (cmdk.js + results renderer hook in).
   window.AtomicAI = {
-    isEnabled,
-    setEnabled,
-    openPanel,
-    closePanel,
-    setResults(list) { currentResults = Array.isArray(list) ? list : []; },
-    ask,
+    isEnabled: isEnabled,
+    setEnabled: setEnabled,
+    openPanel: openPanel,
+    closePanel: closePanel,
+    newConversation: newConversation,
+    setResults: function (list) { state.currentResults = Array.isArray(list) ? list : []; },
+    ask: ask,
+    isConfigured: function () { return state.configured; },
   };
 })();
